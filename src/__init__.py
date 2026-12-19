@@ -1,0 +1,1 @@
+"""Subtitle Studio core package."""
