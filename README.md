@@ -34,7 +34,30 @@ python -m src.subtitle_timeline --demo
 
 - `SPLIT_TRANSLATION_COUNT = 200` 기준 분할 및 마지막 잔여 블록(1~2줄) 처리
 - 누락·중복·미등록 ID와 빈 번역 줄 자동 검출 (`ValidationReport`)
-- 번역 결과에 시간 문자열이 섞여도 원본 타임스탬프 불변 SRT 재조립 (**`unittest` 6/6 통과**)
+- 번역 결과에 시간 문자열이 섞여도 원본 시간 정보로 SRT 재조립
+
+## 순서가 섞이면 복원하고, 번호가 중복되면 중단한다
+
+아래 예시는 프로젝트 폴더에서 Python 3.10 이상으로 실행할 수 있다. 원래 타임라인은 로컬에 두고 번역문만 번호로 연결한다.
+
+~~~python
+from src.subtitle_timeline import TimingRecord, checked_srt
+
+times = [TimingRecord(1, 1.25, 3.8), TimingRecord(2, 4.0, 5.5)]
+print(checked_srt(times, ["[2]네, 잘 들려요.[/2]\n[1]들리시나요?[/1]"]))
+~~~
+
+~~~srt
+1
+00:00:01,250 --> 00:00:03,800
+들리시나요?
+
+2
+00:00:04,000 --> 00:00:05,500
+네, 잘 들려요.
+~~~
+
+번호가 중복되거나 닫는 태그가 틀리면 `checked_srt`는 파일을 만들기 전에 오류를 반환한다. 숫자 태그는 구분자로 예약했다. 번역 블록 밖의 설명과 대사 안의 빈 줄은 거부하고, 일반 줄바꿈은 보존한다. [예외 처리 테스트](tests/test_integrity.py)
 
 ## 검증 범위와 한계
 

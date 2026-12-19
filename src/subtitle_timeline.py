@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
@@ -51,11 +52,28 @@ class ValidationReport:
     unexpected_ids: Tuple[int, ...]
     empty_ids: Tuple[int, ...]
     translations: Dict[int, str]
+    malformed_blocks: Tuple[int, ...] = ()
+
+
+def _check_timing(entry: SubtitleEntry | TimingRecord) -> None:
+    if type(entry.id) is not int or entry.id < 1:
+        raise ValueError("Subtitle IDs must be positive integers")
+    if not (math.isfinite(entry.start_sec) and math.isfinite(entry.end_sec)
+            and 0 <= entry.start_sec <= entry.end_sec):
+        raise ValueError(f"Invalid interval for subtitle {entry.id}")
+
+
+def _body(text: str) -> str:
+    """Normalize line endings and prevent a blank line from starting a new cue."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if re.search(r"\n[ \t]*\n|\[/?\d+\]", text):
+        raise ValueError("Reserved tag or blank line inside a subtitle")
+    return text
 
 
 def format_srt_timestamp(seconds: float) -> str:
     """Convert non-negative seconds into `HH:MM:SS,mmm` SRT format."""
-    if seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0:
         raise ValueError(f"Timestamp must be non-negative, got {seconds}")
     total_ms = int(round(seconds * 1000))
     ms = total_ms % 1000
@@ -93,11 +111,8 @@ def split_for_translation(
     for entry in entries:
         if entry.id in seen_ids:
             raise ValueError(f"Duplicate subtitle id in input: {entry.id}")
-        if entry.end_sec < entry.start_sec:
-            raise ValueError(
-                f"Subtitle id={entry.id} has end_sec < start_sec "
-                f"({entry.end_sec} < {entry.start_sec})"
-            )
+        _check_timing(entry)
+        _body(entry.text)
         seen_ids.add(entry.id)
         timing_records.append(
             TimingRecord(id=entry.id, start_sec=entry.start_sec, end_sec=entry.end_sec)
@@ -118,15 +133,26 @@ def parse_and_validate_translation(
 ) -> ValidationReport:
     """Parse `[id]...[/id]` translation output and verify structural integrity."""
     expected_set = set(expected_ids)
+    if len(expected_set) != len(expected_ids) or any(type(i) is not int or i < 1 for i in expected_ids):
+        raise ValueError("Expected IDs must be unique positive integers")
+    malformed = set()
     translations: Dict[int, str] = {}
     duplicates: List[int] = []
     unexpected: List[int] = []
     empty_ids: List[int] = []
 
-    for block in translated_blocks:
+    for number, block in enumerate(translated_blocks, start=1):
+        end = 0
         for match in _TAG_PATTERN.finditer(block):
-            item_id = int(match.group(1))
-            translated_text = match.group(2).strip()
+            if block[end:match.start()].strip():
+                malformed.add(number)
+            end = match.end()
+            try:
+                item_id = int(match.group(1))
+                translated_text = _body(match.group(2))
+            except ValueError:
+                malformed.add(number)
+                continue
 
             if item_id not in expected_set:
                 if item_id not in unexpected:
@@ -142,9 +168,13 @@ def parse_and_validate_translation(
             if not translated_text:
                 empty_ids.append(item_id)
 
+        if block[end:].strip() or not end:
+            malformed.add(number)
+
     missing = [item_id for item_id in expected_ids if item_id not in translations]
     ok = (
         not missing
+        and not malformed
         and not duplicates
         and not unexpected
         and (allow_empty or not empty_ids)
@@ -159,6 +189,7 @@ def parse_and_validate_translation(
         unexpected_ids=tuple(unexpected),
         empty_ids=tuple(empty_ids),
         translations=translations,
+        malformed_blocks=tuple(sorted(malformed)),
     )
 
 
@@ -167,18 +198,36 @@ def build_srt_from_timing_and_translation(
     translations: Dict[int, str],
 ) -> str:
     """Reassemble final SRT text strictly from preserved timing records."""
+    ids = {r.id for r in timing_records}
+    if len(ids) != len(timing_records) or set(translations) - ids:
+        raise ValueError("Duplicate timing or unexpected translation ID")
     missing = [rec.id for rec in timing_records if rec.id not in translations]
     if missing:
         raise ValueError(f"Missing translations for subtitle IDs: {missing}")
 
     srt_blocks: List[str] = []
     for seq_no, rec in enumerate(timing_records, start=1):
+        _check_timing(rec)
         start_ts = format_srt_timestamp(rec.start_sec)
         end_ts = format_srt_timestamp(rec.end_sec)
-        text = translations[rec.id].strip()
+        text = _body(translations[rec.id])
+        if not text:
+            raise ValueError(f"Empty translation for subtitle {rec.id}")
         srt_blocks.append(f"{seq_no}\n{start_ts} --> {end_ts}\n{text}")
 
     return "\n\n".join(srt_blocks) + ("\n" if srt_blocks else "")
+
+
+def checked_srt(timing_records: Sequence[TimingRecord], translated_blocks: Iterable[str]) -> str:
+    """Only emit SRT after the entire translated response passes validation."""
+    report = parse_and_validate_translation(translated_blocks, [r.id for r in timing_records])
+    if not report.ok:
+        raise ValueError(
+            f"Invalid translation: missing={report.missing_ids}, duplicate={report.duplicate_ids}, "
+            f"unexpected={report.unexpected_ids}, empty={report.empty_ids}, "
+            f"malformed blocks={report.malformed_blocks}"
+        )
+    return build_srt_from_timing_and_translation(timing_records, report.translations)
 
 
 def run_demo() -> None:
@@ -206,7 +255,7 @@ def run_demo() -> None:
     )
     print(f"\n=== Validation OK: {report.ok} ({report.parsed_count}/{report.expected_count}) ===")
     print("\n=== Reassembled SRT ===")
-    print(build_srt_from_timing_and_translation(timing_records, report.translations))
+    print(checked_srt(timing_records, simulated_translation))
 
 
 def main() -> None:
